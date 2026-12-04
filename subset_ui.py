@@ -273,47 +273,98 @@ def serve(host: str = "127.0.0.1", port: int = 8768) -> None:
 
 
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>subset | LH2 DataLabs</title>
+<title>Subset · LH2 AI Labs</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&family=Instrument+Serif:ital@0;1&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
-/* Visual language follows lh2.ai: black canvas, hairline borders, mono eyebrows, serif italic accent, white pill buttons. */
-:root{color-scheme:dark;--bg:#000;--card:#0a0a0a;--surface:#171717;--fg:#fafafa;--muted:#a1a1a1;--hair:rgba(255,255,255,.16);--border:rgba(255,255,255,.1);--accent:#3d96ff;--bad:#ff6568;--ok:#00bb7f;
---mono:"IBM Plex Mono",ui-monospace,monospace;--disp:"Inter","Helvetica Neue",Arial,sans-serif;--serif:"Instrument Serif",Georgia,serif}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 var(--disp);-webkit-font-smoothing:antialiased}
-main{max-width:900px;margin:0 auto;padding:0 max(20px,4vw) 80px}
-.top{display:flex;align-items:center;justify-content:space-between;height:74px;border-bottom:1px solid var(--border);margin-bottom:44px}
-img.logo{height:26px;filter:invert(1) hue-rotate(180deg)}.tag{font:500 10.5px var(--mono);letter-spacing:.18em;text-transform:uppercase;color:var(--muted)}
-.eyebrow,h2{font:500 10.5px var(--mono);letter-spacing:.18em;text-transform:uppercase;color:var(--accent);margin:0 0 16px}
-h1{font-weight:800;font-size:max(34px,min(5vw,54px));line-height:1.04;letter-spacing:-.02em;margin:0 0 14px;max-width:760px}
-h1 em{font:italic 400 1.08em var(--serif);letter-spacing:0}
-.sub{color:var(--muted);font-size:17px;max-width:620px;margin:0 0 36px}
-.card{background:var(--card);border:1px solid var(--hair);border-radius:14px;padding:24px;margin-bottom:18px}
-label.f{display:block;font-weight:600;font-size:13.5px;margin:16px 0 6px}
-input[type=text],input[type=number],input[type=password],select,textarea{width:100%;padding:11px 14px;border:1px solid var(--hair);border-radius:10px;background:var(--surface);color:var(--fg);font:inherit;font-size:14px;transition:border-color .2s}
-input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}input::placeholder{color:#6b6b6b}
-input[type=checkbox]{accent-color:var(--accent);width:15px;height:15px;margin:0}
+/* LH2 AI Labs look: near-monochrome, hairlines, mono eyebrows, pill buttons. Tokens mirror the LH2 tools reference (migration-downloader). */
+:root{
+  color-scheme:dark light;
+  --bg:#000; --panel:#212121; --panel-2:#282828; --line:rgba(255,255,255,.16);
+  --fg:#fff; --muted:#a1a1a1; --dim:#737373;
+  --accent:#f2c14b; --accent-fg:#000; --btn:#fff; --btn-fg:#000;
+  --ok:#57c98a; --warn:#f2c14b; --bad:#ff6b6b; --glow:rgba(255,255,255,.22);
+  --logo-filter:invert(1) hue-rotate(180deg);
+  --disp:"Inter","Helvetica Neue",Arial,sans-serif;
+  --serif:"Instrument Serif",Georgia,serif;
+  --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+  --r-card:14px; --r-panel:12px; --r-input:8px;
+  --ease:cubic-bezier(.2,.7,.2,1);
+  --pad:28px;
+}
+@media (prefers-color-scheme:light){
+  :root{ --bg:#fff; --panel:#fff; --panel-2:#f5f5f5; --line:#e5e5e5;
+         --fg:#0a0a0a; --muted:#5c5c5c; --dim:#737373;
+         --accent:#8a5d00; --accent-fg:#fff; --btn:#0a0a0a; --btn-fg:#fff;
+         --ok:#1a7f4b; --warn:#8a5d00; --bad:#c62828; --glow:rgba(0,0,0,.18);
+         --logo-filter:none; }
+}
+*{box-sizing:border-box}
+html,body{max-width:100%;overflow-x:hidden}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 var(--disp);-webkit-text-size-adjust:100%;-webkit-font-smoothing:antialiased}
+header{padding:18px var(--pad);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:16px;flex-wrap:wrap;position:sticky;top:0;background:var(--bg);z-index:5}
+.brand{font-family:var(--mono);font-size:12px;font-weight:500;letter-spacing:.16em;text-transform:uppercase;color:var(--fg);padding-right:16px;border-right:1px solid var(--line);white-space:nowrap}
+header h1{font-size:20px;margin:0;font-weight:500;letter-spacing:-.01em;max-width:none}
+h1 em{font-family:var(--serif);font-style:italic;font-weight:400;font-size:1.15em}
+header .sub{color:var(--muted);font-family:var(--mono);font-size:11px;letter-spacing:.06em;text-transform:uppercase;margin:0;max-width:none}
+header img.logo{margin-left:auto}
+img.logo{height:26px;filter:var(--logo-filter)}
+main{max-width:900px;margin:0 auto;padding:24px var(--pad) 80px}
+.eyebrow{font-family:var(--mono);font-size:11px;font-weight:500;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);margin:0 0 10px}
+h2.hero{font-size:max(24px,min(3.4vw,32px));font-weight:500;line-height:1.15;letter-spacing:-.015em;margin:0 0 12px;max-width:760px}
+h2.hero em{font-size:1.1em}
+p.sub{color:var(--muted);font-size:15px;max-width:680px;margin:0 0 24px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-card);overflow:hidden;min-width:0;padding:0 18px 18px;margin-bottom:18px}
+.card h2{margin:0 -18px 16px;font-family:var(--mono);font-size:11px;font-weight:500;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);padding:14px 18px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+label.f{display:block;font-family:var(--mono);font-size:10.5px;font-weight:500;color:var(--muted);margin:16px 0 6px;text-transform:uppercase;letter-spacing:.14em}
+input[type=text],input[type=number],input[type=password],select,textarea{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-input);background:transparent;color:var(--fg);font:inherit;font-size:14px;min-height:44px;transition:border-color .2s}
+select option{background:var(--panel);color:var(--fg)}
+input:focus,select:focus,textarea:focus{outline:0;border-color:var(--accent);box-shadow:0 0 0 3px var(--glow)}
+button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
+input::placeholder,textarea::placeholder{color:var(--dim)}
+input[type=checkbox]{accent-color:var(--btn);width:15px;height:15px;margin:0;min-height:0}
 .row{display:flex;gap:14px;flex-wrap:wrap}.row>div{flex:1;min-width:150px}
-button{font:600 13.5px var(--disp);letter-spacing:.005em;padding:12px 24px;border-radius:100px;border:1px solid #fff;background:#fff;color:#000;cursor:pointer;transition:all .2s}
-button:hover{background:#e6e6e6}button.sec{background:transparent;color:#fff;border-color:rgba(255,255,255,.35)}button.sec:hover{border-color:#fff;background:rgba(255,255,255,.06)}
-button:disabled{opacity:.45;cursor:default}
-.small,.note{color:var(--muted);font-size:13px;margin:6px 0}.note{border-left:2px solid var(--accent);padding-left:12px}
-.picks,#picker{max-height:260px;overflow:auto;border:1px solid var(--hair);border-radius:10px;padding:6px 14px;margin-top:10px;font:13px var(--mono);background:var(--surface)}
+button{font:500 14px var(--disp);padding:11px 22px;min-height:44px;border-radius:100px;border:1px solid var(--btn);background:var(--btn);color:var(--btn-fg);cursor:pointer;transition:all .2s}
+button:hover:not(:disabled){box-shadow:0 0 0 4px var(--glow)}
+button.sec{background:transparent;color:var(--fg);border:1px solid var(--line);padding:7px 14px;font-size:13px;min-height:34px;white-space:nowrap}
+button.sec:hover:not(:disabled){border-color:var(--fg);box-shadow:none}
+button:disabled{opacity:.4;cursor:default}
+.small,.note{color:var(--muted);font-size:13px;margin:6px 0}
+.note{background:var(--panel-2);border:1px solid var(--line);border-left:2px solid var(--accent);border-radius:var(--r-panel);padding:12px 16px;font-size:13.5px}
+.picks,#picker{max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:var(--r-input);padding:6px 14px;margin-top:10px;font:13px var(--mono);background:transparent}
 .err{color:var(--bad);font-weight:600}.ok{color:var(--ok);font-weight:600}
-.bar{height:6px;background:var(--surface);border-radius:100px;overflow:hidden;margin:12px 0}.bar>i{display:block;height:100%;background:var(--accent);width:0;transition:width .4s}
-pre{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px;max-height:240px;overflow:auto;font:12px var(--mono);white-space:pre-wrap;color:#d4d4d4}
-table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:8px 8px;border-bottom:1px solid var(--border);vertical-align:top}
-th{font:500 10.5px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
-.picks details{border-bottom:1px solid var(--border)}.picks summary{cursor:pointer;padding:7px 0;list-style-position:inside}.picks details label{display:flex;gap:10px;padding:3px 0 3px 28px}.picks .gc{margin-left:6px}
-hr{border:0;border-top:1px solid var(--border);margin:22px 0}details>summary.small{cursor:pointer}
-.picks .br{margin-left:auto;padding-left:10px;white-space:nowrap}.picks .br select,.picks .br input{width:auto;max-width:240px;padding:2px 8px;font:12px var(--mono);border-radius:6px}
-button.brbtn{padding:1px 10px;font:500 11.5px var(--mono);background:transparent;color:var(--muted);border-color:var(--hair)}button.brbtn:hover{color:#fff;background:transparent}
-#msg{margin-left:14px}.hidden{display:none}code{font:12.5px var(--mono);background:var(--surface);padding:1px 6px;border-radius:5px}
-@media (max-width:600px){.card{padding:18px}.top{margin-bottom:28px}}
-</style></head><body><main>
-<div class="top"><img class="logo" src="/logo.svg" alt="LH2 DataLabs" onerror="this.remove()"><span class="tag">DataLabs / subset</span></div>
+.bar{height:6px;background:var(--panel-2);border-radius:100px;overflow:hidden;margin:12px 0}.bar>i{display:block;height:100%;background:var(--accent);width:0;transition:width .4s}
+pre{background:transparent;border:1px solid var(--line);border-radius:var(--r-input);padding:14px;max-height:min(50vh,520px);overflow:auto;font:12.5px var(--mono);white-space:pre-wrap;word-break:break-word;color:var(--fg)}
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+td,th{text-align:left;padding:12px 18px;border-bottom:1px solid var(--line);vertical-align:middle}
+th{font-family:var(--mono);font-weight:500;font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);white-space:nowrap}
+tbody tr:hover,table tr:hover td{background:var(--panel-2)}
+tr:last-child td{border-bottom:0}
+.pill{display:inline-block;padding:2px 10px;border-radius:100px;font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.pill.run{color:var(--accent);border-color:var(--accent)}.pill.ok{color:var(--ok);border-color:var(--ok)}.pill.bad{color:var(--bad);border-color:var(--bad)}.pill.warn{color:var(--warn);border-color:var(--warn)}
+a{color:var(--fg);text-underline-offset:3px}
+.picks details{border-bottom:1px solid var(--line)}.picks summary{cursor:pointer;padding:7px 0;list-style-position:inside}.picks details label{display:flex;gap:10px;padding:3px 0 3px 28px}.picks .gc{margin-left:6px}
+hr{border:0;border-top:1px solid var(--line);margin:22px 0}details>summary.small{cursor:pointer}
+.picks .br{margin-left:auto;padding-left:10px;white-space:nowrap}.picks .br select,.picks .br input{width:auto;max-width:240px;padding:2px 8px;font:12px var(--mono);border-radius:6px;min-height:0}
+button.brbtn{padding:1px 10px;min-height:0;font:500 11.5px var(--mono);background:transparent;color:var(--muted);border-color:var(--line)}button.brbtn:hover:not(:disabled){color:var(--fg);border-color:var(--fg);background:transparent;box-shadow:none}
+#msg{margin-left:14px}.hidden,[hidden]{display:none!important}
+code{font-family:var(--mono);font-size:12px;background:var(--panel-2);padding:1px 5px;border-radius:3px}
+@media (max-width:900px){
+  :root{--pad:16px}
+  header{position:static}
+  .brand{border-right:0;padding-right:0}
+  .scroll table{min-width:420px}
+  .scroll td,.scroll th{padding:9px 12px}
+  pre{font-size:12px;max-height:44vh}
+}
+@media (max-width:420px){.scroll table{min-width:320px}.card{padding:0 14px 14px}.card h2{margin:0 -14px 14px}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body>
+<header><span class="brand">LH2 AI Labs</span><h1><em>Subset</em></h1><span class="sub">Commit-history sampling</span><img class="logo" src="/logo.svg" alt="LH2 DataLabs" onerror="this.remove()"></header>
+<main>
 <div class="eyebrow">Commit-history sampling</div>
-<h1>Keep the first <em>__KEEP__%</em> of every repo.</h1>
+<h2 class="hero">Keep the first <em>__KEEP__%</em> of every repo.</h2>
 <p class="sub">Pick repos from a folder or straight from your access token, and download a zip of history samples. Each sample is the first __KEEP__% of commits; repos with fewer than __MIN__ commits are skipped and listed with the reason. Sampling only: no metrics, no profiling.</p>
 __DOCKER_NOTE__
 <form id="f" onsubmit="return false">
@@ -345,7 +396,7 @@ __DOCKER_NOTE__
 <div class="card hidden" id="runcard" style="margin-top:16px"><h2>Progress</h2><div class="bar"><i id="bar"></i></div>
 <div id="stats" class="small"></div><pre id="log"></pre>
 <div id="done" class="hidden"><p class="ok">Finished.</p><button id="dl" type="button">Download zip</button>
-<h2 style="margin-top:16px">Repos not sampled</h2><table id="skips"></table></div></div>
+<h2 style="margin-top:16px">Repos not sampled</h2><div class="scroll"><table id="skips"></table></div></div></div>
 <script>
 const $=s=>document.querySelector(s), csrf=$('[name=csrf_token]').value;
 const post=(p,d)=>fetch(p,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:d});
