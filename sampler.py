@@ -1,7 +1,7 @@
 """First-N% commit-history sampling engine for subset.
 
-Cutoff maths: keep the first ceil(total * pct / 100) commits of the default branch (or the
-branch asked for), drop every other ref and tag, then gc. Stdlib-only so subset ships standalone.
+Cutoff maths: keep the first min(ceil(total * pct / 100), MAX_COMMITS) commits of the default branch
+(or the branch asked for), drop every other ref and tag, then gc. Stdlib-only so subset ships standalone.
 
 Every repo that is *not* sampled gets a line in samples/sampling_log.jsonl and a
 WARNING in the run log carrying the reason.
@@ -17,13 +17,17 @@ import re
 import shutil
 import subprocess
 import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+
+import pr_metadata
 
 SAMPLE_ENV = "SAMPLE"
 MIN_COMMITS_ENV = "SAMPLE_MIN_COMMITS"
 REPOS_ENV = "SAMPLE_REPOS"
 DEFAULT_MIN_COMMITS = 20
+MAX_COMMITS = 200  # a sample is the smaller of the pct slice and this many commits
 GIT_TIMEOUT_SECONDS = 900
 SAMPLES_DIRNAME = "samples"
 LOG_NAME = "sampling_log.jsonl"
@@ -243,13 +247,14 @@ def _requested_branch(repo: Path, name: str) -> tuple[str, str, str]:
     raise SampleSkipped(f"branch {name!r} not found (branches: {shown or 'none'})")
 
 
-def _cutoff(repo: Path, ref: str, pct: float, min_commits: int) -> tuple[str, int, int]:
+def _cutoff(repo: Path, ref: str, pct: float, min_commits: int,
+            max_commits: int = MAX_COMMITS) -> tuple[str, int, int]:
     total = int(_git(["rev-list", "--count", ref, "--"], repo).stdout.strip())
     if total < min_commits:
         raise SampleSkipped(
             f"only {total} commits on {ref!r}, below the minimum of {min_commits}"
         )
-    keep = min(total, max(1, math.ceil(total * pct / 100)))
+    keep = min(total, max_commits, max(1, math.ceil(total * pct / 100)))
     # Topological, not date order: commit dates can be skewed or merged out of order,
     # and only a topo prefix is closed under "parent of", so the ancestors of
     # shas[keep-1] can never exceed `keep`.
@@ -334,8 +339,13 @@ def take_sample(
     log: logging.Logger,
     extra_manifest: dict | None = None,
     branch: str | None = None,
+    max_commits: int = MAX_COMMITS,
+    pr_fetch: Callable[[set[str]], tuple[list[dict], dict]] | None = None,
 ) -> bool:
-    """Write run_dir/samples/<slug>/ holding the first pct% of history.
+    """Write run_dir/samples/<slug>/ holding the first pct% of history, at most max_commits commits.
+
+    `pr_fetch(sample_shas)` returns (relevant PRs, info) for the commits kept; the PRs go to
+    run_dir/samples/extras/<slug>/. None = no forge API for this source (recorded in the manifest).
 
     `branch` picks the branch to sample (local branch, else origin's); None = the default
     branch. A branch that does not exist is a logged skip, never a fallback to the default.
@@ -366,7 +376,7 @@ def take_sample(
         branch, branch_ref, branch_how = (
             _requested_branch(source, requested) if requested else _default_branch(source))
         log.info("SAMPLE %s: using branch %s (%s)", repo_name, branch, branch_how)
-        cutoff_sha, total, keep = _cutoff(source, branch_ref, pct, min_commits)
+        cutoff_sha, total, keep = _cutoff(source, branch_ref, pct, min_commits, max_commits)
 
         for stale in (dest, staging):
             if stale.exists():
@@ -384,17 +394,34 @@ def take_sample(
         if not fsck_clean:
             raise SampleSkipped(f"sample failed git fsck: {fsck.stdout.strip() or fsck.stderr.strip()[:300]}")
 
+        pr_info = {"status": "not_collected", "reason": "no forge API for this source (local repo or Plastic)"}
+        if pr_fetch is not None:
+            sample_shas = set(_git(["rev-list", sample_branch, "--"], staging).stdout.split())
+            try:
+                prs, pr_info = pr_fetch(sample_shas)
+                if pr_info.get("status") == "collected":
+                    pr_metadata.write(run_dir / SAMPLES_DIRNAME / pr_metadata.EXTRAS_DIRNAME, slug, prs, pr_info,
+                                      repo=repo_name, cutoff_sha=cutoff_sha)
+                else:
+                    log.warning("PR METADATA %s: %s", repo_name, pr_info.get("reason"))
+            except Exception as exc:  # PR metadata is best effort; the git sample stands on its own
+                pr_info = {"status": "failed", "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
+                log.warning("PR METADATA %s: %s", repo_name, pr_info["reason"])
+
         manifest = {
             "repo": repo_name,
             "branch_sampled": branch,
             "branch_chosen_by": branch_how,
             "sample_branch_name": sample_branch,
             "requested_pct": pct,
+            "max_commits": max_commits,
+            "capped_by_max_commits": math.ceil(total * pct / 100) > max_commits,
             "total_commits": total,
             "cutoff_commit_index": keep,
             "cutoff_commit_sha": cutoff_sha,
             "reachable_commits_in_sample": reachable,
             "fsck_clean": fsck_clean,
+            "pr_metadata": pr_info,
             "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             **(extra_manifest or {}),
         }
@@ -407,6 +434,7 @@ def take_sample(
             "branch": branch, "branch_chosen_by": branch_how,
             "total_commits": total, "sampled_commits": reachable,
             "fsck_clean": fsck_clean,
+            "pr_metadata": pr_info,
             **({"source_vcs": extra_manifest["source_vcs"]} if extra_manifest and "source_vcs" in extra_manifest else {}),
         })
         return True
@@ -447,7 +475,7 @@ def logged_slugs(run_dir: Path) -> set[str]:
 def write_report(run_dir: Path, pct: float, min_commits: int,
                  repo_filter: frozenset[str] = frozenset(),
                  unmatched: list[str] | None = None, branch: str | None = None,
-                 repo_branches: dict[str, str] | None = None) -> dict:
+                 repo_branches: dict[str, str] | None = None, max_commits: int = MAX_COMMITS) -> dict:
     """Collapse sampling_log.jsonl (latest entry per repo wins) into a report."""
     samples_dir = run_dir / SAMPLES_DIRNAME
     latest: dict[str, dict] = {}
@@ -462,6 +490,7 @@ def write_report(run_dir: Path, pct: float, min_commits: int,
     report = {
         "sample_pct": pct,
         "min_commits": min_commits,
+        "max_commits": max_commits,
         "selected_repos": sorted(repo_filter) or "all",
         "selectors_matching_no_repo": unmatched or [],
         "branch": branch or "default",

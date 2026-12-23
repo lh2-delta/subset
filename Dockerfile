@@ -13,7 +13,7 @@ RUN if [ "$PLASTIC" = "1" ]; then \
     fi; rm -f /tmp/install-plastic-cm.sh
 
 WORKDIR /app
-COPY subset.py subset_ui.py sampler.py repo_discovery.py plastic.py LH2-DataLabs.svg ./
+COPY subset.py subset_ui.py sampler.py pr_metadata.py repo_discovery.py plastic.py LH2-DataLabs.svg ./
 RUN mkdir -p /app/outputs /data/repos
 
 ENV SUBSET_DOCKER=1 \

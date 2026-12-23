@@ -20,6 +20,7 @@ from pathlib import Path
 import sampler
 import subset
 import plastic
+import pr_metadata
 import repo_discovery
 import subset_ui
 
@@ -858,6 +859,126 @@ class UiBranchTests(UiTests):
         html = urllib.request.urlopen(self.base + "/").read().decode()
         self.assertIn('name="branch"', html)
         self.assertIn("/branches", html)
+
+
+class CommitCapTests(Base):
+    def test_cap_is_200_and_applies_when_five_percent_is_more(self):
+        self.assertEqual(subset.MAX_COMMITS, 200)
+        big = self.tmp / "huge"
+        big.mkdir()
+        git(big, "init", "-q", "-b", "main")
+        stream = "".join(
+            f"commit refs/heads/main\ncommitter t <t@e.com> {1700000000 + i} +0000\n"
+            f"data 2\nc{i % 10}\n\n"
+            for i in range(4100))
+        subprocess.run(["git", "fast-import", "--quiet"], cwd=big, input=stream, text=True, check=True)
+        result = subset.run_job([subset.Target("huge", local_path=big)], output_dir=self.tmp / "cap")
+        sample = result["run_dir"] / "samples" / "huge"
+        self.assertEqual(git(sample, "rev-list", "--count", "HEAD"), "200")  # 5% of 4100 = 205
+        manifest = json.loads((sample / "SAMPLE_MANIFEST.json").read_text())
+        self.assertEqual((manifest["max_commits"], manifest["capped_by_max_commits"]), (200, True))
+        self.assertEqual(result["report"]["max_commits"], 200)
+
+    def test_smaller_of_pct_and_cap_wins(self):
+        result = subset.run_job(subset.discover_local_repos(self.repos), output_dir=self.tmp / "small")
+        manifest = json.loads((result["run_dir"] / "samples" / "acme__big" / "SAMPLE_MANIFEST.json").read_text())
+        self.assertEqual((manifest["cutoff_commit_index"], manifest["capped_by_max_commits"]), (2, False))
+
+    def test_explicit_lower_cap(self):
+        result = subset.run_job([subset.Target("solo", local_path=self.repos / "solo")], pct=50, max_commits=7,
+                                output_dir=self.tmp / "low")
+        self.assertEqual(git(result["run_dir"] / "samples" / "solo", "rev-list", "--count", "HEAD"), "7")
+
+
+class PrMetadataTests(Base):
+    def prs_for(self, shas):
+        # PR 1 merged into the sample, PR 2 head commit inside it (short sha), PR 3 outside, PR 4 no shas
+        return [
+            ({"number": 1, "title": "in"}, [shas[3], "0" * 40]),
+            ({"number": 2, "title": "head in"}, [None, shas[5][:10]]),
+            ({"number": 3, "title": "out"}, ["1" * 40, "2" * 40]),
+            ({"number": 4, "title": "none"}, [None, None]),
+        ]
+
+    def target(self, platform="github"):
+        return subset.Target("org/cloned", clone_url=(self.repos / "solo").as_uri(), platform=platform)
+
+    def test_collect_keeps_only_prs_inside_the_sample(self):
+        shas = [f"{i:040x}" for i in range(10)]
+        with unittest.mock.patch.dict(pr_metadata.FETCHERS, {"github": lambda *_a: self.prs_for(shas)}):
+            prs, info = pr_metadata.collect(self.target(), {"github": "tok"}, set(shas))
+        self.assertEqual([p["number"] for p in prs], [1, 2])
+        self.assertEqual((info["status"], info["total_prs_seen"], info["relevant_prs"]), ("collected", 4, 2))
+
+    def test_collect_reports_missing_token_and_api_failure(self):
+        _, info = pr_metadata.collect(self.target(), {}, set())
+        self.assertEqual((info["status"], info["reason"]), ("not_collected", "no github token"))
+        err = repo_discovery.DiscoveryError("Could not list pull requests: HTTP 403.")
+        with unittest.mock.patch.dict(pr_metadata.FETCHERS, {"github": unittest.mock.Mock(side_effect=err)}):
+            _, info = pr_metadata.collect(self.target(), {"github": "tok"}, set())
+        self.assertEqual(info["status"], "failed")
+        self.assertNotIn("tok", info["reason"])
+
+    def test_remote_run_writes_extras_manifest_and_zip(self):
+        def fake(target, token, insecure):
+            head = git(self.repos / "solo", "rev-list", "--reverse", "HEAD").splitlines()[0]
+            return [({"number": 7, "title": "first commit"}, [head, None]),
+                    ({"number": 8, "title": "late"}, ["9" * 40, None])]
+        with unittest.mock.patch.dict(pr_metadata.FETCHERS, {"github": fake}):
+            result = subset.run_job([self.target()], pct=10, min_commits=20, tokens={"github": "tok"},
+                                    output_dir=self.tmp / "pr")
+        extras = result["run_dir"] / "samples" / "extras" / "org__cloned"
+        self.assertEqual([p["number"] for p in json.loads((extras / "pullrequests.json").read_text())], [7])
+        info = json.loads((extras / "pr-metadata-manifest.json").read_text())
+        self.assertEqual((info["status"], info["relevant_prs"], info["repo"]), ("collected", 1, "org/cloned"))
+        manifest = json.loads((result["run_dir"] / "samples" / "org__cloned" / "SAMPLE_MANIFEST.json").read_text())
+        self.assertEqual(manifest["pr_metadata"]["status"], "collected")
+        self.assertIn("subset-" + result["run_dir"].name.split("subset-")[1] + "/samples/extras/org__cloned/pullrequests.json",
+                      zipfile.ZipFile(result["zip"]).namelist())
+        self.assertNotIn("tok", (extras / "pullrequests.json").read_text())
+
+    def test_pr_failure_never_blocks_the_git_sample(self):
+        with unittest.mock.patch.dict(pr_metadata.FETCHERS, {"github": unittest.mock.Mock(side_effect=RuntimeError("boom"))}):
+            result = subset.run_job([self.target()], pct=10, tokens={"github": "tok"}, output_dir=self.tmp / "prfail")
+        self.assertEqual(result["report"]["sampled_count"], 1)
+        manifest = json.loads((result["run_dir"] / "samples" / "org__cloned" / "SAMPLE_MANIFEST.json").read_text())
+        self.assertEqual(manifest["pr_metadata"]["status"], "failed")
+        self.assertFalse((result["run_dir"] / "samples" / "extras").exists())
+
+    def test_local_repo_records_not_collected(self):
+        result = subset.run_job([subset.Target("solo", local_path=self.repos / "solo")], pct=10,
+                                output_dir=self.tmp / "loc")
+        manifest = json.loads((result["run_dir"] / "samples" / "solo" / "SAMPLE_MANIFEST.json").read_text())
+        self.assertEqual(manifest["pr_metadata"]["status"], "not_collected")
+        self.assertFalse((result["run_dir"] / "samples" / "extras").exists())
+
+    def test_github_fetcher_paginates_via_api(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakePulls)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(setattr, repo_discovery, "GITHUB_API", repo_discovery.GITHUB_API)
+        repo_discovery.GITHUB_API = f"http://127.0.0.1:{server.server_address[1]}/gh"
+        sample = {f"{5:040x}", f"{150:040x}"}
+        prs, info = pr_metadata.collect(subset.Target("acme/widgets", platform="github"), {"github": "tok"}, sample)
+        self.assertEqual([p["number"] for p in prs], [5, 150])
+        self.assertEqual(info["total_prs_seen"], 152)
+
+
+class FakePulls(BaseHTTPRequestHandler):
+    def log_message(self, *_a):
+        pass
+
+    def do_GET(self):  # noqa: N802
+        url = urllib.parse.urlsplit(self.path)
+        page = int(urllib.parse.parse_qs(url.query).get("page", ["1"])[0])
+        if url.path != "/gh/repos/acme/widgets/pulls":
+            self.send_response(404); self.end_headers(); return
+        rows = [{"number": i, "merge_commit_sha": f"{i:040x}", "head": {"sha": f"f{i:039x}"}} for i in range(152)]
+        data = json.dumps(rows[(page - 1) * 100: page * 100]).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
 
 if __name__ == "__main__":
