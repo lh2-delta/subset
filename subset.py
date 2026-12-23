@@ -4,6 +4,8 @@
 Sources:
   --local-repos-dir DIR   every git repo found under DIR (copied, never modified), plus Plastic SCM workspaces
                           (.plastic/) and Plastic fast-export files (*.fe)
+  --archive FILE.tar.gz   a migration-downloader archive (GitHub, GitLab or Bitbucket): no token, no network; the git data
+                          and the PRs inside the sample come from the archive (also found under --local-repos-dir)
   --remote SPEC           owner/repo, or a github/gitlab/bitbucket URL (cloned in full, then sliced)
   --plastic SPEC          a Unity Version Control (Plastic SCM) repo: name@server:port or name@org@cloud (needs cm)
   --plastic-server S      every repo on a Plastic server (needs cm; narrow with --repo)
@@ -48,6 +50,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+import archive_input
 import plastic
 import pr_metadata
 import repo_discovery
@@ -63,6 +66,7 @@ SAMPLE_PCT = 5.0
 MIN_COMMITS = 20
 MAX_COMMITS = sampler.MAX_COMMITS  # a sample is at most this many commits, even when 5% is more
 DEFAULT_WORKERS = 4
+ARCHIVE_PLATFORM = "archive"
 
 DEFAULT_OUTPUT = Path(os.environ.get("SUBSET_OUTPUT_DIR", "").strip() or HERE / "outputs")
 CLONE_TIMEOUT_SECONDS = 1800
@@ -104,6 +108,8 @@ def discover_local_repos(root: Path) -> list[Target]:
         for f in entries:
             if not f.name.startswith(".") and plastic.is_export_file(f):
                 found.append(plastic.export_target(rel_name(f.with_suffix("")), f))
+            elif not f.name.startswith(".") and archive_input.is_archive(f):
+                found.append(archive_target(f, rel_name(f.parent / archive_input.archive_stem(f))))
         if depth >= MAX_DISCOVERY_DEPTH:
             return
         for child in (p for p in entries if p.is_dir() and not p.name.startswith(".")):
@@ -111,6 +117,10 @@ def discover_local_repos(root: Path) -> list[Target]:
 
     walk(root, 0)
     return sorted(found, key=lambda t: t.full_name)
+
+
+def archive_target(path: Path, full_name: str | None = None) -> Target:
+    return Target(full_name=full_name or archive_input.archive_stem(path), local_path=path, platform=ARCHIVE_PLATFORM)
 
 
 def resolve_local_selectors(root: Path, selectors: list[str]) -> list[Target]:
@@ -275,6 +285,8 @@ def list_branches(target: Target, tokens: dict[str, str] | None = None,
         return plastic.list_branches(target.clone_url), "/main"
     if target.platform == "plastic_export":
         return [], "/main"  # a .fe file is only read when sampled; type the branch instead
+    if target.platform == ARCHIVE_PLATFORM:
+        return [], None  # an archive is only read when sampled; type the branch instead
     if target.local_path is not None:
         return sampler.branch_names(target.local_path), sampler.default_branch_name(target.local_path)
     return remote_branches(target, tokens, insecure_tls)
@@ -402,6 +414,39 @@ def sample_plastic(target: Target, run_dir: Path, pct: float, min_commits: int, 
         shutil.rmtree(clone, ignore_errors=True)
 
 
+def sample_archive(target: Target, run_dir: Path, pct: float, min_commits: int, log: logging.Logger,
+                   branch: str | None = None, max_commits: int = MAX_COMMITS) -> bool:
+    """Sample every repo in a migration-downloader archive (no token): git data and PRs both come from the archive."""
+    work = run_dir / "clones" / f"{target.slug}.unpack"
+    try:
+        units = archive_input.unpack(target.local_path, work, log)
+    except (archive_input.ArchiveError, OSError) as exc:
+        shutil.rmtree(work, ignore_errors=True)
+        sampler.log_skip(run_dir, target.full_name, target.slug, f"archive not readable: {exc}", log, branch)
+        return False
+    any_ok = False
+    try:
+        for unit in units:
+            slug = Target(full_name=unit.name).slug
+            clone = run_dir / "clones" / slug
+            try:
+                archive_input.make_clone(unit, clone)
+            except archive_input.ArchiveError as exc:
+                sampler.log_skip(run_dir, unit.name, slug, str(exc), log, branch)
+                continue
+            try:
+                any_ok |= sampler.take_sample(
+                    repo_name=unit.name, slug=slug, source=clone, disposable=True, run_dir=run_dir, pct=pct,
+                    min_commits=min_commits, log=log, branch=branch, max_commits=max_commits,
+                    extra_manifest={"source_archive": unit.archive, "archive_kind": unit.kind},
+                    pr_fetch=lambda shas, u=unit: archive_input.collect(u, shas))
+            finally:
+                shutil.rmtree(clone, ignore_errors=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return any_ok
+
+
 def run_job(
     targets: list[Target],
     *,
@@ -454,6 +499,8 @@ def run_job(
             if not sampler.is_selected(repo_filter, target.full_name):
                 sampler.log_skip(run_dir, target.full_name, target.slug,
                                  f"not in the selected sample list ({sampler.REPOS_ENV})", log)
+            elif target.platform == ARCHIVE_PLATFORM:
+                ok = sample_archive(target, run_dir, pct, min_commits, log, want, max_commits)
             elif target.platform in (plastic.PLATFORM, "plastic_export"):
                 ok = sample_plastic(target, run_dir, pct, min_commits, clone_timeout, log, want, max_commits)
             elif target.local_path is not None:
@@ -515,6 +562,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo-path", action="append", type=Path, default=[],
                     help="exact path of one git working tree to sample (repeatable); "
                          "unambiguous alternative to --local-repos-dir + --repo")
+    ap.add_argument("--archive", action="append", type=Path, default=[],
+                    help="migration-downloader archive (.tar.gz; GitHub, GitLab or Bitbucket): sampled offline, "
+                         "PRs inside the sample come from the archive (repeatable)")
     ap.add_argument("--remote", action="append", default=[], help="owner/repo or repo URL (repeatable)")
     ap.add_argument("--remote-file", type=Path, help="text file with one --remote entry per line")
     ap.add_argument("--default-platform", choices=["github", "gitlab", "bitbucket"], default="github")
@@ -611,6 +661,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             local = discover_local_repos(args.local_repos_dir)
         targets += local
+    for path in args.archive:
+        if not archive_input.is_archive(path):
+            print(f"error: not a .tar.gz / .tgz file: {path}", file=sys.stderr)
+            return 2
+        targets.append(archive_target(path.resolve()))
     for path in args.repo_path:
         if not (path / ".git").exists():
             print(f"error: not a git working tree: {path}", file=sys.stderr)
@@ -626,7 +681,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
     if not targets:
-        print("error: no repos found; give --local-repos-dir, --repo-path, --remote, --discover or a --plastic option",
+        print("error: no repos found; give --local-repos-dir, --repo-path, --archive, --remote, --discover or a --plastic option",
               file=sys.stderr)
         return 2
 

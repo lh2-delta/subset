@@ -400,8 +400,10 @@ def take_sample(
             try:
                 prs, pr_info = pr_fetch(sample_shas)
                 if pr_info.get("status") == "collected":
+                    files = pr_info.pop("extra_files", None)
+                    pr_info = {**pr_info, "extra_files": sorted(files or {})}
                     pr_metadata.write(run_dir / SAMPLES_DIRNAME / pr_metadata.EXTRAS_DIRNAME, slug, prs, pr_info,
-                                      repo=repo_name, cutoff_sha=cutoff_sha)
+                                      repo=repo_name, cutoff_sha=cutoff_sha, files=files)
                 else:
                     log.warning("PR METADATA %s: %s", repo_name, pr_info.get("reason"))
             except Exception as exc:  # PR metadata is best effort; the git sample stands on its own

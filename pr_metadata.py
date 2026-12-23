@@ -134,11 +134,14 @@ def collect(target: Target, tokens: dict[str, str], sample_shas: set[str],
                       "relevant_prs": len(relevant)}
 
 
-def write(extras_root: Path, slug: str, prs: list[dict], info: dict, *, repo: str, cutoff_sha: str) -> Path:
+def write(extras_root: Path, slug: str, prs: list[dict], info: dict, *, repo: str, cutoff_sha: str,
+          files: dict[str, list[dict]] | None = None) -> Path:
     """extras/<slug>/pullrequests.json + pr-metadata-manifest.json, the layout Squirrel pairs by name."""
     dest = extras_root / slug
     dest.mkdir(parents=True, exist_ok=True)
     (dest / PR_FILE).write_text(json.dumps(prs, indent=2), encoding="utf-8")
+    for fname, records in (files or {}).items():   # reviews, comments, events of the kept PRs
+        (dest / Path(fname).name).write_text(json.dumps(records, indent=2), encoding="utf-8")
     manifest = {"repo": repo, "cutoff_commit_sha": cutoff_sha,
                 "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), **info}
     (dest / INFO_FILE).write_text(json.dumps(manifest, indent=2), encoding="utf-8")

@@ -1,7 +1,9 @@
 # subset (version 1.0.0)
 
 Keep only the **first 5% of each repo's commit history (at most 200 commits)**, with the pull-request metadata that belongs to it, and package the results as a zip.
-Sampling only: no metrics, no profiling. Network use is limited to listing repos and pull requests with your token, `git clone`, and `cm` for Plastic SCM servers.
+Sampling only: no metrics, no profiling. Network use is limited to listing repos and pull requests with your token (not needed when sampling migration-downloader archives), `git clone`, and `cm` for Plastic SCM servers.
+
+Input can be a repo folder, a remote repo (token), or a migration-downloader `.tar.gz` (no token).
 
 Use it when you already know which repos you want a history sample of and don't need any
 metrics about them.
@@ -165,7 +167,33 @@ with `requested_branch` in `sampling_log.jsonl`. It is never swapped for the def
 The branch sampled is recorded in `SAMPLE_MANIFEST.json` (`branch_sampled`, `branch_chosen_by: "requested"`),
 in each `sampling_log.jsonl` line, and in `sampling_report.json` (`branch`, `repo_branches`).
 
-## Pull-request metadata
+## Sampling from a migration-downloader archive (no token)
+
+Give subset the `<repo>.tar.gz` that migration-downloader wrote and it samples **offline**: no token, no clone, no API call.
+The git data and the pull requests both come from the archive.
+
+```bash
+python subset.py --archive ./acme-widgets-123.tar.gz            # repeatable
+python subset.py --local-repos-dir ./archives                   # *.tar.gz / *.tgz in the folder are picked up too
+```
+
+| Platform | Git data read | PR records read |
+|---|---|---|
+| GitHub | `repositories/<owner>/<repo>.git/` (one archive can hold several repos; each is sampled) | `pull_requests_*.json`, split per repo by their `repository` URL; `pull_request_reviews_*`, `pull_request_review_comments_*`, `issue_comments_*`, `issue_events_*` filtered to the kept PRs |
+| GitLab | `project.bundle` | `tree/project/merge_requests.ndjson` (repo name from `tree/project.json`) |
+| Bitbucket | `<repo>.git/` at the archive root | `pull_requests_*.json` (repo name from `repositories_*.json`) |
+
+The sample is cut exactly like any other repo (first 5% / 200 commits of the default branch, `--branch` works, under 20 commits
+skipped) and written to `samples/<org__repo>/`. A PR is kept when its merge commit or head commit (`merge_commit_sha`, `head.sha`,
+`merge_commit.hash`, `diff_head_sha` ...) is in the sample; base commits do not count. Kept PRs go to
+`samples/extras/<org__repo>/pullrequests.json` with `pr-metadata-manifest.json` (`source: archive`).
+
+Archive members are read as untrusted data: unsafe paths (`..`, absolute) reject the archive, links are never extracted, and
+git is only run as `git clone` from the unpacked local copy (config and hooks inside the archive are not used). A file that is not a
+migration-downloader archive (no git data) is logged as not sampled. Archives are streamed once; free disk for one unpacked repo
+per worker is needed. Extras that sit beside the archive (`extras/<repo>/`) are not read.
+
+## Pull-request metadata (remote repos, token)
 
 For **remote repos** (GitHub, GitLab, Bitbucket Cloud, Bitbucket Data Center) subset also lists the repo's pull / merge requests
 through the forge API, using the same token as the clone, and keeps only the **relevant** ones: a PR whose merge commit (merge,
