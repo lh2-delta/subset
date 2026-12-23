@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""subset: sample the first N% of commit history of many repos. Sampling only, no metrics.
+"""subset: sample the first 5% (at most 200 commits) of commit history of many repos, plus PR metadata for remote repos. No metrics.
 
 Sources:
   --local-repos-dir DIR   every git repo found under DIR (copied, never modified), plus Plastic SCM workspaces
@@ -26,7 +26,8 @@ Usage:
   python subset.py --ui                       # browser UI on http://127.0.0.1:8768
 
 Output: outputs/subset-<stamp>/ with samples/<org__repo>/, samples/sampling_log.jsonl,
-samples/sampling_report.json, logs/subset.log, plus outputs/subset-<stamp>.zip.
+samples/sampling_report.json, samples/extras/<org__repo>/ (pull requests inside the sample; remote repos with a token),
+logs/subset.log, plus outputs/subset-<stamp>.zip.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import plastic
+import pr_metadata
 import repo_discovery
 import sampler
 from repo_discovery import Target
@@ -55,10 +57,11 @@ from repo_discovery import Target
 HERE = Path(__file__).resolve().parent
 sampler.load_dotenv_file(HERE / ".env")
 
-# Fixed on purpose: every sample keeps the first 5% of commits, and repos with fewer
+# Fixed on purpose: every sample keeps the first 5% of commits (at most 200), and repos with fewer
 # than 20 commits are skipped (logged). Not configurable from .env, the CLI or the UI.
 SAMPLE_PCT = 5.0
 MIN_COMMITS = 20
+MAX_COMMITS = sampler.MAX_COMMITS  # a sample is at most this many commits, even when 5% is more
 DEFAULT_WORKERS = 4
 
 DEFAULT_OUTPUT = Path(os.environ.get("SUBSET_OUTPUT_DIR", "").strip() or HERE / "outputs")
@@ -360,7 +363,7 @@ def zip_run_dir(run_dir: Path) -> Path:
 
 
 def sample_plastic(target: Target, run_dir: Path, pct: float, min_commits: int, timeout: int,
-                   log: logging.Logger, branch: str | None = None) -> bool:
+                   log: logging.Logger, branch: str | None = None, max_commits: int = MAX_COMMITS) -> bool:
     """Turn a Plastic repo (server repo or fast-export file) into git, then sample it like any repo.
 
     branch: a Plastic branch (``/main/task001``); None or ``/main`` = Plastic's main branch."""
@@ -394,7 +397,7 @@ def sample_plastic(target: Target, run_dir: Path, pct: float, min_commits: int, 
     try:
         return sampler.take_sample(repo_name=target.full_name, slug=target.slug, source=clone, disposable=True,
                                    run_dir=run_dir, pct=pct, min_commits=min_commits, log=log, extra_manifest=extra,
-                                   branch=git_branch)
+                                   branch=git_branch, max_commits=max_commits)
     finally:
         shutil.rmtree(clone, ignore_errors=True)
 
@@ -404,6 +407,7 @@ def run_job(
     *,
     pct: float = SAMPLE_PCT,
     min_commits: int = MIN_COMMITS,
+    max_commits: int = MAX_COMMITS,
     workers: int = DEFAULT_WORKERS,
     output_dir: Path,
     tokens: dict[str, str] | None = None,
@@ -436,8 +440,8 @@ def run_job(
     lock = threading.Lock()
     progress.update(run_dir=str(run_dir), total=len(targets), done=0, sampled=0, skipped=0,
                     current=[], recent=recent.lines)
-    log.info("subset: %s repo(s), keep first %g%% of commits, min %s commits, %s worker(s), branch: %s",
-             len(targets), pct, min_commits, workers, branch or "default")
+    log.info("subset: %s repo(s), keep first %g%% of commits (max %s), min %s commits, %s worker(s), branch: %s",
+             len(targets), pct, max_commits, min_commits, workers, branch or "default")
     for sel, name in sorted(repo_branches.items()):
         log.info("subset: branch for %s: %s", sel, name)
 
@@ -451,12 +455,12 @@ def run_job(
                 sampler.log_skip(run_dir, target.full_name, target.slug,
                                  f"not in the selected sample list ({sampler.REPOS_ENV})", log)
             elif target.platform in (plastic.PLATFORM, "plastic_export"):
-                ok = sample_plastic(target, run_dir, pct, min_commits, clone_timeout, log, want)
+                ok = sample_plastic(target, run_dir, pct, min_commits, clone_timeout, log, want, max_commits)
             elif target.local_path is not None:
                 ok = sampler.take_sample(
                     repo_name=target.full_name, slug=target.slug, source=target.local_path,
                     disposable=False, run_dir=run_dir, pct=pct, min_commits=min_commits, log=log,
-                    branch=want)
+                    branch=want, max_commits=max_commits)
             else:
                 clone = run_dir / "clones" / target.slug
                 try:
@@ -467,7 +471,8 @@ def run_job(
                     ok = sampler.take_sample(
                         repo_name=target.full_name, slug=target.slug, source=clone,
                         disposable=True, run_dir=run_dir, pct=pct, min_commits=min_commits, log=log,
-                        branch=want)
+                        branch=want, max_commits=max_commits,
+                        pr_fetch=lambda shas, t=target: pr_metadata.collect(t, tokens, shas, insecure_tls))
                     shutil.rmtree(clone, ignore_errors=True)
         except Exception as exc:  # one bad repo must not stop the batch
             sampler.log_skip(run_dir, target.full_name, target.slug,
@@ -487,7 +492,7 @@ def run_job(
     unmatched_branches = sampler.unmatched_selectors(frozenset(repo_branches), [t.full_name for t in targets])
     if unmatched_branches:
         log.warning("--repo-branch names matching no repo: %s", ", ".join(unmatched_branches))
-    report = sampler.write_report(run_dir, pct, min_commits, repo_filter, unmatched, branch, repo_branches)
+    report = sampler.write_report(run_dir, pct, min_commits, repo_filter, unmatched, branch, repo_branches, max_commits)
     shutil.rmtree(run_dir / "clones", ignore_errors=True)
     log.info("done: %s sampled, %s skipped", report["sampled_count"], report["skipped_count"])
     zip_path = zip_run_dir(run_dir)

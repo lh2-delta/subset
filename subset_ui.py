@@ -80,7 +80,7 @@ def page() -> str:
     )
     return (PAGE.replace("__CSRF__", CSRF_TOKEN).replace("__DC_URL_JS__", json.dumps(subset.dc_url_from_env()).replace("<", "\\u003c")).replace("__DC_URL__", escape(subset.dc_url_from_env())).replace("__DOCKER_NOTE__", docker_note)
             .replace("__LOCAL_DIR__", escape(default_local_dir()))
-            .replace("__KEEP__", f"{subset.SAMPLE_PCT:g}").replace("__MIN__", str(subset.MIN_COMMITS)))
+            .replace("__KEEP__", f"{subset.SAMPLE_PCT:g}").replace("__MIN__", str(subset.MIN_COMMITS)).replace("__MAX__", str(subset.MAX_COMMITS)))
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -365,7 +365,7 @@ code{font-family:var(--mono);font-size:12px;background:var(--panel-2);padding:1p
 <main>
 <div class="eyebrow">Commit-history sampling</div>
 <h2 class="hero">Keep the first <em>__KEEP__%</em> of every repo.</h2>
-<p class="sub">Pick repos from a folder or straight from your access token, and download a zip of history samples. Each sample is the first __KEEP__% of commits; repos with fewer than __MIN__ commits are skipped and listed with the reason. Sampling only: no metrics, no profiling.</p>
+<p class="sub">Pick repos from a folder or straight from your access token, and download a zip of history samples. Each sample is the first __KEEP__% of commits (at most __MAX__), plus the pull requests inside it for remote repos; repos with fewer than __MIN__ commits are skipped and listed with the reason. Sampling only: no metrics, no profiling.</p>
 __DOCKER_NOTE__
 <form id="f" onsubmit="return false">
 <input type="hidden" name="csrf_token" value="__CSRF__">

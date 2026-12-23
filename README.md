@@ -1,24 +1,26 @@
 # subset (version 1.0.0)
 
-Keep only the **first 5% of each repo's commit history** and package the results as a zip.
-Sampling only: no metrics, no profiling. Network use is limited to listing repos with your token, `git clone`, and `cm` for Plastic SCM servers.
+Keep only the **first 5% of each repo's commit history (at most 200 commits)**, with the pull-request metadata that belongs to it, and package the results as a zip.
+Sampling only: no metrics, no profiling. Network use is limited to listing repos and pull requests with your token, `git clone`, and `cm` for Plastic SCM servers.
 
 Use it when you already know which repos you want a history sample of and don't need any
 metrics about them.
 
 ## Fixed settings
 
-Every sample is the **first 5% of commits** (rounded up, at least 1), and repos with **fewer than 20
-commits are skipped** and logged. These are fixed in the code (`SAMPLE_PCT` and `MIN_COMMITS` in
-`subset.py`); they cannot be changed from `.env`, the UI or the command line.
+Every sample is the **first 5% of commits** (rounded up, at least 1) **or 200 commits, whichever is lower**, and repos with **fewer than 20
+commits are skipped** and logged. These are fixed in the code (`SAMPLE_PCT`, `MIN_COMMITS` and `MAX_COMMITS` in
+`subset.py`); they cannot be changed from `.env`, the UI or the command line. A repo of 4,001+ commits is cut at 200.
 
 ## What you get
 
 Each run creates `outputs/subset-<timestamp>/` and a matching `outputs/subset-<timestamp>.zip`:
 
 ```
-samples/<org__repo>/            a standalone git repo holding the first 5% of commits
-samples/<org__repo>/SAMPLE_MANIFEST.json   branch, totals, cutoff commit, fsck result
+samples/<org__repo>/            a standalone git repo (full .git history of the sample) holding the first 5% / 200 commits
+samples/<org__repo>/SAMPLE_MANIFEST.json   branch, totals, cutoff commit, fsck result, cap, PR-metadata status
+samples/extras/<org__repo>/pullrequests.json          the PRs inside the sample (remote repos with a token)
+samples/extras/<org__repo>/pr-metadata-manifest.json  platform, counts, match rule, cutoff commit
 samples/sampling_log.jsonl      one line per repo: sampled (+ the branch), or skipped + the reason
 samples/sampling_report.json    the same, summarised (sampled / skipped lists)
 logs/subset.log                 full run log
@@ -26,7 +28,7 @@ logs/subset.log                 full run log
 
 **The samples contain real source code and history.** Treat the zip accordingly.
 
-How a sample is cut: take the repo's default branch (or the branch you chose, see "Choosing the branch"), keep the oldest `ceil(total x 5 / 100)`
+How a sample is cut: take the repo's default branch (or the branch you chose, see "Choosing the branch"), keep the oldest `min(ceil(total x 5 / 100), 200)`
 commits, delete every other branch, tag and remote, then `git gc`. Tags are deleted because a tag
 past the cutoff would keep the later history reachable.
 
@@ -163,10 +165,25 @@ with `requested_branch` in `sampling_log.jsonl`. It is never swapped for the def
 The branch sampled is recorded in `SAMPLE_MANIFEST.json` (`branch_sampled`, `branch_chosen_by: "requested"`),
 in each `sampling_log.jsonl` line, and in `sampling_report.json` (`branch`, `repo_branches`).
 
+## Pull-request metadata
+
+For **remote repos** (GitHub, GitLab, Bitbucket Cloud, Bitbucket Data Center) subset also lists the repo's pull / merge requests
+through the forge API, using the same token as the clone, and keeps only the **relevant** ones: a PR whose merge commit (merge,
+squash or rebase result) or head commit is one of the commits kept in the sample. PRs about history the sample does not contain are
+dropped. The records are the forge's own JSON, written as `samples/extras/<org__repo>/pullrequests.json`, next to a
+`pr-metadata-manifest.json` (platform, `total_prs_seen`, `relevant_prs`, match rule, cutoff commit). The `extras/<repo>/` layout is
+the one Squirrel pairs by name.
+
+- Local repos, Plastic repos and remote repos without a token get no PR metadata; `SAMPLE_MANIFEST.json` says so
+  (`pr_metadata.status` = `not_collected` + reason). An API failure is `failed` + reason and a log warning; the git sample is still made.
+- PRs are not redacted here; run the zip through your normal redaction before delivery.
+- Review comments, reviews and per-PR commit lists are not fetched (one list call per page of 100 PRs, so rate limits stay low).
+- Matching is on the sampled branch only: a PR merged into another branch has its merge commit outside the sample and is dropped.
+
 ## Unity Version Control (Plastic SCM)
 
 Plastic repos are sampled the same way as git repos: the history is turned into a git repo first, then the first 5% of
-commits of Plastic's `/main` branch is kept (repos under 20 changesets on `/main` are skipped). Each Plastic changeset becomes one
+commits (max 200) of Plastic's `/main` branch is kept (repos under 20 changesets on `/main` are skipped). Each Plastic changeset becomes one
 git commit (message `Changeset: N <comment>`); child branches, labels and other refs are removed as usual.
 `SAMPLE_MANIFEST.json` adds `"source_vcs": "plastic"` and the repo spec or export file name.
 
@@ -229,6 +246,7 @@ A name passed to `--repo` that matches no repo is reported under `selectors_matc
 
 - Local repos are **copied** before slicing, so you need free disk space for one copy per worker at a time.
 - One branch per repo is sampled: the default branch, or the one you chose.
+- PR metadata needs a token with read access to pull requests (GitHub: `repo` / fine-grained "Pull requests: read").
 - One run at a time in the UI. Close the terminal and a running job stops.
 - The UI binds to `127.0.0.1` (or `0.0.0.0` inside Docker, published to your host only through the compose port).
 
