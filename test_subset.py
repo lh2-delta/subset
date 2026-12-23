@@ -19,6 +19,7 @@ from pathlib import Path
 
 import sampler
 import subset
+import archive_input
 import plastic
 import pr_metadata
 import repo_discovery
@@ -979,6 +980,140 @@ class FakePulls(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+
+class ArchiveInputTests(Base):
+    """migration-downloader archives (GitHub / GitLab / Bitbucket layouts), synthetic."""
+
+    def setUp(self):
+        super().setUp()
+        self.src = self.repos / "solo"                      # 30 commits on main
+        self.shas = git(self.src, "rev-list", "--reverse", "HEAD").splitlines()
+        self.bare = self.tmp / "bare.git"
+        git(self.tmp, "clone", "-q", "--bare", str(self.src), str(self.bare))
+        self.arch = self.tmp / "archives"
+        self.arch.mkdir()
+
+    def make(self, name, entries, git_arc=None, bundle=False):
+        """entries: {arcname: json-able | list-of-dicts for ndjson}; adds the bare repo at git_arc or a bundle."""
+        import tarfile
+        path = self.arch / name
+        with tarfile.open(path, "w:gz") as tar:
+            if git_arc:
+                tar.add(self.bare, arcname=git_arc)
+            if bundle:
+                b = self.tmp / "project.bundle"
+                git(self.src, "bundle", "create", str(b), "--all")
+                tar.add(b, arcname="project.bundle")
+            for arc, data in entries.items():
+                raw = ("\n".join(json.dumps(r) for r in data) if arc.endswith(".ndjson") else json.dumps(data)).encode()
+                info = tarfile.TarInfo(arc)
+                info.size = len(raw)
+                tar.addfile(info, __import__("io").BytesIO(raw))
+        return path
+
+    def sample(self, path):
+        return subset.run_job([subset.archive_target(path)], pct=10, min_commits=20, output_dir=self.tmp / "o")
+
+    def assert_sample(self, result, slug, numbers):
+        sample = result["run_dir"] / "samples" / slug
+        self.assertEqual(git(sample, "rev-list", "--count", "HEAD"), "3")
+        extras = result["run_dir"] / "samples" / "extras" / slug
+        got = [p.get("number", p.get("iid", p.get("id"))) for p in json.loads((extras / "pullrequests.json").read_text())]
+        self.assertEqual(got, numbers)
+        manifest = json.loads((sample / "SAMPLE_MANIFEST.json").read_text())
+        self.assertEqual((manifest["pr_metadata"]["source"], manifest["pr_metadata"]["status"]), ("archive", "collected"))
+        return extras
+
+    def test_github_archive(self):
+        path = self.make("acme-widgets-123.tar.gz", {
+            "pull_requests_000001.json": [
+                {"number": 1, "repository": "https://github.com/acme/widgets", "head": {"sha": "a" * 40},
+                 "merge_commit_sha": self.shas[1], "title": "in"},
+                {"number": 2, "repository": "https://github.com/acme/widgets", "head": {"sha": self.shas[2]}, "title": "head in"},
+                {"number": 3, "repository": "https://github.com/acme/widgets", "head": {"sha": self.shas[20]},
+                 "merge_commit_sha": self.shas[25], "title": "out"}],
+            "pull_request_reviews_000001.json": [
+                {"pull_request": "https://github.com/acme/widgets/pull/1", "state": "APPROVED"},
+                {"pull_request": "https://github.com/acme/widgets/pull/3", "state": "APPROVED"}],
+        }, git_arc="repositories/acme/widgets.git")
+        result = self.sample(path)
+        extras = self.assert_sample(result, "acme__widgets", [1, 2])
+        reviews = json.loads((extras / "pull_request_reviews_000001.json").read_text())
+        self.assertEqual([r["pull_request"][-1] for r in reviews], ["1"])
+        self.assertEqual(result["report"]["sampled"][0]["repo"], "acme/widgets")
+
+    def test_github_archive_with_two_repos_splits_prs(self):
+        import tarfile
+        two = self.arch / "multi2.tar.gz"
+        with tarfile.open(two, "w:gz") as tar:
+            tar.add(self.bare, arcname="repositories/acme/one.git")
+            twin = self.tmp / "twin.git"
+            shutil.copytree(self.bare, twin)  # tar stores a second add of the same inodes as hardlinks
+            tar.add(twin, arcname="repositories/acme/two.git")
+            raw = json.dumps([
+                {"number": 1, "repository": "https://github.com/acme/one", "merge_commit_sha": self.shas[1]},
+                {"number": 1, "repository": "https://github.com/acme/two", "merge_commit_sha": "b" * 40}]).encode()
+            info = tarfile.TarInfo("pull_requests_000001.json")
+            info.size = len(raw)
+            tar.addfile(info, __import__("io").BytesIO(raw))
+        result = self.sample(two)
+        self.assertEqual(sorted(e["repo"] for e in result["report"]["sampled"]), ["acme/one", "acme/two"])
+        base = result["run_dir"] / "samples" / "extras"
+        self.assertEqual(len(json.loads((base / "acme__one" / "pullrequests.json").read_text())), 1)
+        self.assertEqual(json.loads((base / "acme__two" / "pullrequests.json").read_text()), [])
+
+    def test_gitlab_archive(self):
+        path = self.make("grp-proj-77.tar.gz", {
+            "tree/project.json": {"path_with_namespace": "grp/proj"},
+            "tree/project/merge_requests.ndjson": [
+                {"iid": 1, "title": "in", "merge_commit_sha": self.shas[1]},
+                {"iid": 2, "title": "diff head", "merge_request_diff": {"head_commit_sha": self.shas[2]}},
+                {"iid": 3, "title": "out", "merge_commit_sha": self.shas[27]}]}, bundle=True)
+        result = self.sample(path)
+        extras = self.assert_sample(result, "grp__proj", [1, 2])
+        self.assertEqual(json.loads((extras / "pr-metadata-manifest.json").read_text())["archive_kind"], "gitlab")
+
+    def test_bitbucket_archive(self):
+        path = self.make("ws-repo.tar.gz", {
+            "repositories_000001.json": [{"full_name": "ws/repo"}],
+            "pull_requests_000001.json": [
+                {"id": 4, "title": "in", "merge_commit": {"hash": self.shas[1][:12]}},
+                {"id": 5, "title": "out", "merge_commit": {"hash": self.shas[26][:12]}}]}, git_arc="repo.git")
+        extras = self.assert_sample(self.sample(path), "ws__repo", [4])
+        self.assertEqual(json.loads((extras / "pr-metadata-manifest.json").read_text())["relevant_prs"], 1)
+
+    def test_no_token_or_network_is_used(self):
+        path = self.make("ws-repo.tar.gz", {"pull_requests_000001.json": []}, git_arc="repo.git")
+        with unittest.mock.patch("urllib.request.urlopen", side_effect=AssertionError("network")):
+            result = self.sample(path)
+        self.assertEqual(result["report"]["sampled_count"], 1)
+
+    def test_bad_archives_are_skips(self):
+        import tarfile
+        empty = self.make("nothing.tar.gz", {"readme.txt": "x"})
+        evil = self.arch / "evil.tar.gz"
+        with tarfile.open(evil, "w:gz") as tar:
+            raw = b"x"
+            info = tarfile.TarInfo("../escape.txt")
+            info.size = 1
+            tar.addfile(info, __import__("io").BytesIO(raw))
+        junk = self.arch / "junk.tar.gz"
+        junk.write_bytes(b"not a tar")
+        for p, text in ((empty, "no git data"), (evil, "unsafe path"), (junk, "cannot read archive")):
+            result = subset.run_job([subset.archive_target(p)], output_dir=self.tmp / ("o-" + p.stem))
+            self.assertEqual(result["report"]["sampled_count"], 0)
+            self.assertIn(text, result["report"]["skipped"][0]["reason"])
+        self.assertFalse((self.arch / ".." / "escape.txt").exists())
+
+    def test_found_in_local_folder_and_cli(self):
+        path = self.make("ws-repo.tar.gz", {"pull_requests_000001.json": []}, git_arc="repo.git")
+        found = subset.discover_local_repos(self.arch)
+        self.assertEqual([(t.full_name, t.platform) for t in found], [("ws-repo", "archive")])
+        self.assertEqual(subset.list_branches(found[0]), ([], None))
+        rc = subset.main(["--archive", str(path), "--output-dir", str(self.tmp / "cli")])
+        self.assertEqual(rc, 0)
+        self.assertEqual(subset.main(["--archive", str(self.tmp / "nope.zip")]), 2)
 
 
 if __name__ == "__main__":
